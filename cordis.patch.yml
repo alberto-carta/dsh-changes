@@ -1,0 +1,5 @@
+# The Host half serves the workspace-change API and the `changes` tool; the
+# Client half registers the Changes conversation tab and the tool card.
+- insert:
+    - id: dsh-changes
+      name: '@local/dsh-changes'

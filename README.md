@@ -32,10 +32,15 @@ the folder by hand.
 ## Checkpoints
 
 At the start of every top-level turn the host snapshots each repository's work
-tree as a commit built through a scratch index. The repository's own index, work
-tree, branches and tags are never touched. Checkpoints are anchored under
-`refs/dsh-changes/<session>/<turn>` and pruned to the newest 40 turns per session.
-They make the *since last message* lens survive a restart of the host.
+tree as a commit built through a scratch index. The repository's real index, work
+tree, branches and tags are never modified. Checkpoints are anchored under
+`refs/dsh-changes/<session>/<worktree-key>-<turn>` (the key separates linked
+worktrees) and pruned to the newest 40 turns per session. They make the *since
+last message* lens survive a restart of the host.
+
+A file that was already untracked when the checkpoint was taken is compared with
+its own checkpoint content, so it appears only once it actually changes — and an
+unchanged untracked file never shows up as an addition.
 
 Sessions that started before the plugin was installed, and turns that ran inside
 a subagent, have no checkpoint: the tab then says so and falls back to
@@ -46,10 +51,9 @@ a subagent, have no checkpoint: the tab then says so and falls back to
 The default groups can be replaced per workspace with:
 
 ```json
-// <workspace>/.dsh/changes-groups.json
 {
   "version": 1,
-  "extends": "none",          // "default" merges over the shipped groups
+  "extends": "none",
   "groups": [
     { "id": "code", "label": "Code", "patterns": ["*.ts", "*.tsx"] },
     { "id": "data", "label": "Data", "patterns": ["*.csv", "*.parquet"] },
@@ -57,6 +61,9 @@ The default groups can be replaced per workspace with:
   ]
 }
 ```
+
+That is `<workspace>/.dsh/changes-groups.json`; `extends` is `"default"` to merge
+over the shipped groups or `"none"` to replace them.
 
 The first group whose pattern matches claims the file; a group with an empty
 pattern list is the catch-all. A pattern without a slash matches the file name at
@@ -84,14 +91,18 @@ take precedence over the workspace file.
 
 ## Limits
 
-- Read-only: no add, commit, checkout, stash or reset ever touches your index.
+- Read-only for your work: no commit, checkout, stash or reset ever runs, and the
+  checkpoint's `git add` writes only a scratch index under the temp directory.
 - A turn checkpoint covers the whole work tree, including untracked files that
   `.gitignore` does not exclude; very large trees make the checkpoint slower.
 - Untracked diffs are synthesized from the file contents; binary files report a
   placeholder instead of a textual diff.
 - Per-file diffs are capped at 512 KiB and the overview at 2 000 files.
-- Repository discovery searches six levels down and skips `node_modules`, build
+- Repository discovery searches six levels down, adds the repository that
+  encloses the workspace when there is one, and skips `node_modules`, build
   outputs, virtual environments and other common heavy directories.
+- The HTTP route only serves a workspace that a session in this process names, so
+  a same-origin client cannot use it to scan or write arbitrary directories.
 
 ## Build and test
 

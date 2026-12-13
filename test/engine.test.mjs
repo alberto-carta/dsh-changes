@@ -6,10 +6,11 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import test from 'node:test'
 
+import { symlink } from 'node:fs/promises'
 import {
   classify, findRepos, matchGlob, normalizeGroups, overviewOf, parseNumstatZ,
-  parseStatusV2Z, checkpointsOf, checkpointTurn, fileDiff, suggestGroups,
-  saveGroups, effectiveGroups, DEFAULT_GROUPS, __test,
+  parseNameStatusZ, parseStatusV2Z, checkpointsOf, checkpointTurn, fileDiff,
+  suggestGroups, saveGroups, effectiveGroups, DEFAULT_GROUPS, __test,
 } from '../index.js'
 
 const run = promisify(execFile)
@@ -86,6 +87,26 @@ test('status and numstat parsers read real git output', async () => {
   }
 })
 
+test('rename records use the new path as path and the old one as origPath', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'repo')
+    await makeRepo(repo, { 'old.txt': 'same content\n' })
+    await git(['mv', 'old.txt', 'new.txt'], repo)
+    const out = await git(['diff', '--name-status', '-z', '-M', 'HEAD'], repo)
+    const [entry] = parseNameStatusZ(out)
+    assert.equal(entry.status, 'R')
+    assert.equal(entry.path, 'new.txt')
+    assert.equal(entry.origPath, 'old.txt')
+    const overview = await overviewOf({ cwd: root, sessionId: 's', mode: 'worktree' })
+    const file = overview.repos[0].files[0]
+    assert.equal(file.path, 'new.txt')
+    assert.equal(file.oldPath, 'old.txt')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('findRepos finds nested repositories and skips node_modules', async () => {
   const root = await tempWorkspace()
   try {
@@ -95,6 +116,38 @@ test('findRepos finds nested repositories and skips node_modules', async () => {
     const repos = await findRepos(root)
     const paths = repos.map((repo) => repo.relPath).sort()
     assert.deepEqual(paths, ['alpha', 'nested/beta'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a workspace inside a repository reports that enclosing repository', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'project')
+    await makeRepo(repo, { 'src/a.txt': 'one\n' })
+    await mkdir(join(repo, 'nested', 'work'), { recursive: true })
+    const repos = await findRepos(join(repo, 'nested', 'work'))
+    assert.equal(repos.length, 1)
+    assert.equal(repos[0].relPath, '.')
+    assert.equal(repos[0].root, repo)
+    const overview = await overviewOf({ cwd: join(repo, 'nested', 'work'), sessionId: 's', mode: 'worktree' })
+    assert.equal(overview.repos.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a symlinked workspace still yields its repositories', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'real')
+    await makeRepo(repo, { 'a.txt': 'one\n' })
+    const link = join(root, 'link')
+    await symlink(repo, link)
+    const repos = await findRepos(link)
+    assert.equal(repos.length, 1)
+    assert.equal(repos[0].root, repo)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -156,6 +209,33 @@ test('checkpoints make last-message mode show only later changes', async () => {
   }
 })
 
+test('an untracked file that predates the checkpoint is diffed against it', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'repo')
+    await makeRepo(repo, { 'a.txt': 'one\n' })
+    await writeFile(join(repo, 'notes.txt'), 'alpha\nbeta\n')
+    const session = { id: 'session-u', header: { cwd: root } }
+    await checkpointTurn(session, 1)
+    const before = await overviewOf({ cwd: root, sessionId: 'session-u', mode: 'turn', turn: 1 })
+    assert.equal(before.repos[0].files.length, 0)
+    await writeFile(join(repo, 'notes.txt'), 'alpha\nbeta\ngamma\n')
+    const after = await overviewOf({ cwd: root, sessionId: 'session-u', mode: 'turn', turn: 1 })
+    assert.equal(after.repos[0].files.length, 1)
+    assert.equal(after.repos[0].files[0].path, 'notes.txt')
+    assert.equal(after.repos[0].files[0].untracked, true)
+    assert.equal(after.repos[0].files[0].additions, 1)
+    assert.equal(after.repos[0].files[0].deletions, 0)
+    const checkpoints = await checkpointsOf('session-u', [{ root: repo }])
+    const diff = await fileDiff({ root: repo, relPath: 'repo' }, 'notes.txt', checkpoints[0].repos[repo])
+    assert.match(diff.diff, /\+gamma/u)
+    assert.match(diff.diff, /--- a\/notes.txt/u)
+    assert.doesNotMatch(diff.diff, /new file mode/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('a session without checkpoints degrades to the working tree', async () => {
   const root = await tempWorkspace()
   try {
@@ -167,6 +247,53 @@ test('a session without checkpoints degrades to the working tree', async () => {
     assert.equal(overview.mode.effective, 'worktree')
     assert.equal(overview.repos[0].files.length, 1)
     assert.match(String(overview.mode.note), /checkpoint/u)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('a symlinked file cannot leak content from outside the repository', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'repo')
+    await makeRepo(repo, { 'a.txt': 'one\n' })
+    const outside = join(root, 'secret.txt')
+    await writeFile(outside, 'OUTSIDE SECRET\n')
+    await symlink(outside, join(repo, 'leak.txt'))
+    await assert.rejects(
+      () => fileDiff({ root: repo, relPath: 'repo' }, 'leak.txt', undefined),
+      (error) => error.code === 'outside-repo',
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('checkpoints of linked worktrees do not collide', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'main')
+    await makeRepo(repo, { 'a.txt': 'one\n' })
+    const worktree = join(root, 'wt')
+    await git(['worktree', 'add', '-q', '-b', 'wt-branch', worktree], repo)
+    const session = { id: 'session-wt', header: { cwd: root } }
+    await checkpointTurn(session, 1)
+    // Change only the worktree after its checkpoint.
+    await writeFile(join(worktree, 'a.txt'), 'one\ntwo\n')
+    const inMain = await checkpointsOf('session-wt', [{ root: repo }])
+    const inWorktree = await checkpointsOf('session-wt', [{ root: worktree }])
+    assert.equal(inMain.length, 1)
+    assert.equal(inWorktree.length, 1)
+    assert.equal(inMain[0].turn, 1)
+    assert.equal(inWorktree[0].turn, 1)
+    // Each root keeps its own commit for the same turn.
+    assert.notEqual(inMain[0].repos[repo], inWorktree[0].repos[worktree])
+    // The worktree snapshot sees its own later edit; the main checkout stays clean.
+    const mainOverview = await overviewOf({ cwd: root, sessionId: 'session-wt', mode: 'turn', turn: 1 })
+    const mainRepo = mainOverview.repos.find((entry) => entry.root === repo)
+    const wtRepo = mainOverview.repos.find((entry) => entry.root === worktree)
+    assert.equal(mainRepo.files.length, 0)
+    assert.equal(wtRepo.files.length, 1)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

@@ -79,7 +79,6 @@ window.__ModuleLoader__.load({
       close: 'Close',
       loading: 'Loading…',
       warmup: 'Reading the repositories…',
-      stale: 'Last refresh failed: ',
       baseHead: 'against HEAD',
       baseTurn: 'against the start of turn {turn}',
       baseSession: 'against the start of the session',
@@ -146,7 +145,6 @@ window.__ModuleLoader__.load({
       close: 'Chiudi',
       loading: 'Caricamento…',
       warmup: 'Lettura dei repository…',
-      stale: 'Ultimo aggiornamento non riuscito: ',
       baseHead: 'rispetto a HEAD',
       baseTurn: 'rispetto all’inizio del turno {turn}',
       baseSession: 'rispetto all’inizio della sessione',
@@ -193,13 +191,16 @@ window.__ModuleLoader__.load({
     /** Component-local styles; every color is a Host theme token. */
     const styles = {
       root: {
+        isolation: 'isolate',
         display: 'flex',
         flexDirection: 'column',
         height: '100%',
         minHeight: 0,
         width: '100%',
+        boxSizing: 'border-box',
+        overflow: 'hidden',
         color: 'var(--dsw-alias-label-primary)',
-        background: 'var(--dsw-alias-bg-base)',
+        background: 'var(--dsw-alias-bg-layer-1)',
         fontSize: 13,
       },
       toolbar: {
@@ -590,12 +591,13 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------------ */
 
     /** POST one API operation and normalize its payload. */
-    async function post(op, body) {
+    async function post(op, body, signal) {
       const response = await fetch(`${API}/${op}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify(body),
+        signal,
       })
       const data = await response.json().catch(() => ({}))
       if (!response.ok || data?.ok === false) {
@@ -1012,12 +1014,17 @@ window.__ModuleLoader__.load({
 
     /** The category editor: reorder-free list of groups with labels and patterns. */
     function CategoryEditor(props) {
-      const { t, groups, onSave, onReset, onApplyWorkspace, onClose, usingLocal, usingWorkspace } = props
+      const { t, groups, onSave, onReset, onApplyWorkspace, onClose, onCopyPrompt, usingLocal, usingWorkspace } = props
       const [draft, setDraft] = React.useState(() => groups.map((group) => ({ ...group, patternsText: (group.patterns ?? []).join(', ') })))
       const [note, setNote] = React.useState('')
+      // Polling hands over a fresh array every few seconds; reset the draft only
+      // when the groups' content actually changed, never on array identity.
+      const signature = groups
+        .map((group) => `${group.id}\u0000${group.label}\u0000${(group.patterns ?? []).join(',')}`)
+        .join('\u0001')
       React.useEffect(() => {
         setDraft(groups.map((group) => ({ ...group, patternsText: (group.patterns ?? []).join(', ') })))
-      }, [groups])
+      }, [signature])
       const update = (index, patch) => {
         setDraft((current) => current.map((group, position) => (position === index ? { ...group, ...patch } : group)))
       }
@@ -1079,6 +1086,7 @@ window.__ModuleLoader__.load({
             },
           }, t('reset')),
           h('button', { type: 'button', style: styles.secondaryButton, onClick: onApplyWorkspace }, t('applyWorkspace')),
+          h('button', { type: 'button', style: styles.secondaryButton, onClick: onCopyPrompt }, t('copyPrompt')),
           h('span', { style: { flex: 1 } }),
           note === '' ? null : h('span', { style: styles.dim }, note)))
     }
@@ -1110,6 +1118,7 @@ window.__ModuleLoader__.load({
       const [copied, setCopied] = React.useState('')
       const requestRef = React.useRef(0)
       const diffRequestRef = React.useRef(0)
+      const inFlightRef = React.useRef(false)
 
       React.useEffect(() => {
         setLocalGroups(cwd === undefined ? null : loadLocalGroups(cwd))
@@ -1120,18 +1129,21 @@ window.__ModuleLoader__.load({
 
       const fetchOverview = React.useCallback(async (options = {}) => {
         if (cwd === undefined || cwd === '' || sessionId === undefined) return
+        if (inFlightRef.current) return
+        inFlightRef.current = true
         const serial = requestRef.current + 1
         requestRef.current = serial
         if (options.quiet !== true) setLoading(true)
         try {
-          const data = await post('overview', { cwd, sessionId, mode })
+          const data = await post('overview', { cwd, sessionId, mode }, AbortSignal.timeout(20_000))
           if (requestRef.current !== serial) return
           setOverview(data)
           setError(undefined)
         } catch (caught) {
           if (requestRef.current !== serial) return
-          setError(String(caught?.message ?? caught))
+          if (caught?.name !== 'AbortError' || options.quiet !== true) setError(String(caught?.message ?? caught))
         } finally {
+          inFlightRef.current = false
           if (requestRef.current === serial) setLoading(false)
         }
       }, [cwd, sessionId, mode])
@@ -1198,8 +1210,13 @@ window.__ModuleLoader__.load({
         return (overview?.repos ?? []).find((repo) => repo.relPath === file.repo)
       }, [overview])
 
+      const activeRepo = activeFile?.repo
+      const activePath = activeFile?.path
+      const activeAdditions = activeFile?.additions
+      const activeDeletions = activeFile?.deletions
+      const activeTurn = overview?.mode?.turn
       React.useEffect(() => {
-        if (activeFile === undefined) {
+        if (activeRepo === undefined || activePath === undefined) {
           setDiff(undefined)
           setDiffError(undefined)
           return undefined
@@ -1208,11 +1225,10 @@ window.__ModuleLoader__.load({
         diffRequestRef.current = serial
         setDiffLoading(true)
         setDiffError(undefined)
-        post('diff', { cwd, sessionId, mode, turn: overview?.mode?.turn, repo: activeFile.repo, path: activeFile.path })
+        post('diff', { cwd, sessionId, mode, turn: activeTurn, repo: activeRepo, path: activePath }, AbortSignal.timeout(20_000))
           .then((data) => {
             if (diffRequestRef.current !== serial) return
             setDiff(String(data.diff ?? ''))
-            if (data.truncated === true) setDiffError(null)
           })
           .catch((caught) => {
             if (diffRequestRef.current !== serial) return
@@ -1222,7 +1238,7 @@ window.__ModuleLoader__.load({
             if (diffRequestRef.current === serial) setDiffLoading(false)
           })
         return undefined
-      }, [activeFile, cwd, sessionId, mode, overview?.mode?.turn])
+      }, [activeRepo, activePath, activeAdditions, activeDeletions, cwd, sessionId, mode, activeTurn])
 
       const openInSidebar = React.useCallback((file) => {
         if (file === undefined || sessionId === undefined) return
@@ -1365,6 +1381,7 @@ window.__ModuleLoader__.load({
                 setLocalGroups(null)
                 setEditorOpen(false)
               },
+              onCopyPrompt: () => void copyPrompt(),
             })
             : null),
         error !== undefined && overview === undefined
@@ -1519,7 +1536,6 @@ window.__ModuleLoader__.load({
             file.additions > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-success-primary)' } }, `+${number(file.additions)}`) : null,
             file.deletions > 0 ? h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `−${number(file.deletions)}`) : null),
           h('span', { style: { ...styles.chevron, marginLeft: 6, transform: isOpen ? 'rotate(0deg)' : 'rotate(-90deg)' } }, '▾'),
-          isOpen && errorKey.startsWith(`${key}:`) ? null : null,
           isOpen === false && openFile !== undefined
             ? h('span', {
               role: 'button',

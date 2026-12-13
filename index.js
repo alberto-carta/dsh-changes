@@ -16,6 +16,7 @@
  * checkout, stash or reset ever runs on the real index.
  */
 import { mkdtemp, readFile, readdir, realpath, rm, stat, writeFile, mkdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -161,8 +162,20 @@ function failure(message, code = 'bad-request') {
  * @param {{ cwd: string, env?: Record<string, string>, timeout?: number }} options - run options.
  * @returns {Promise<{ code: number | null, stdout: Buffer, stderr: string }>}
  */
+/** The error one aborted git command rejects with. */
+function abortFailure() {
+  const error = new Error('The read was cancelled.')
+  error.name = 'AbortError'
+  error.code = 'ABORTED'
+  return error
+}
+
 export function git(args, options) {
   return new Promise((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted === true) {
+      rejectPromise(abortFailure())
+      return
+    }
     const child = spawn('git', ['-c', 'core.quotePath=false', '-c', 'color.ui=false', ...args], {
       cwd: options.cwd,
       env: {
@@ -179,18 +192,30 @@ export function git(args, options) {
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
     }, options.timeout ?? GIT_TIMEOUT_MS)
+    const onAbort = () => {
+      child.kill('SIGKILL')
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    const cleanup = () => {
+      clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
+    }
     child.stdout.on('data', (chunk) => out.push(chunk))
     child.stderr.on('data', (chunk) => err.push(chunk))
     child.on('error', (error) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
       rejectPromise(error)
     })
     child.on('close', (code) => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      cleanup()
+      if (options.signal?.aborted === true) {
+        rejectPromise(abortFailure())
+        return
+      }
       resolvePromise({ code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8') })
     })
   })
@@ -280,8 +305,8 @@ export function parseStatusV2Z(text) {
  * @param {string} root - repository top level.
  * @returns {Promise<{ branch: object, files: Array<object> }>}
  */
-export async function statusOf(root) {
-  const stdout = await gitOk(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--find-renames'], { cwd: root })
+export async function statusOf(root, signal) {
+  const stdout = await gitOk(['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--find-renames'], { cwd: root, signal })
   return parseStatusV2Z(stdout.toString('utf8'))
 }
 
@@ -300,9 +325,11 @@ export function parseNameStatusZ(text) {
     if (path === undefined) break
     index += 1
     if (status.startsWith('R') || status.startsWith('C')) {
-      const origPath = tokens[index + 1]
-      if (origPath !== undefined) index += 1
-      files.push({ status: status.charAt(0), path, origPath })
+      // `R100\0old\0new`: the first path is the original, the second the new one.
+      const newPath = tokens[index + 1]
+      if (newPath === undefined) break
+      index += 1
+      files.push({ status: status.charAt(0), path: newPath, origPath: path })
       continue
     }
     files.push({ status: status.charAt(0), path })
@@ -495,6 +522,7 @@ export async function saveGroups(workspace, groups, options = {}) {
  */
 export async function findRepos(workspace, options = {}) {
   const root = resolve(workspace)
+  const realRoot = await realpath(root).catch(() => root)
   const maxDepth = options.maxDepth ?? SCAN_DEPTH
   const maxDirs = options.maxDirs ?? SCAN_DIRS
   const found = []
@@ -524,6 +552,20 @@ export async function findRepos(workspace, options = {}) {
   }
   const repos = []
   const seenRoots = new Set()
+  // A workspace that is a subdirectory of a repository still has one enclosing
+  // repository; report it under `.` so the view shows its changes too.
+  const enclosing = await git(['rev-parse', '--show-toplevel'], { cwd: root })
+  if (enclosing.code === 0) {
+    const top = enclosing.stdout.toString('utf8').trim()
+    if (top !== '') {
+      const realTop = await realpath(top).catch(() => top)
+      const steps = relative(realRoot, realTop)
+      if (steps.startsWith('..') || isAbsolute(steps)) {
+        seenRoots.add(realTop)
+        repos.push({ root: realTop, name: realTop.split(sep).pop() ?? '.', relPath: '.', enclosing: true })
+      }
+    }
+  }
   for (const candidate of found) {
     const result = await git(['rev-parse', '--show-toplevel'], { cwd: candidate })
     if (result.code !== 0) continue
@@ -531,13 +573,63 @@ export async function findRepos(workspace, options = {}) {
     if (top === '') continue
     const realTop = await realpath(top).catch(() => top)
     if (seenRoots.has(realTop)) continue
-    const steps = relative(root, top)
+    const steps = relative(realRoot, top)
     if (steps !== '' && (steps.startsWith('..') || isAbsolute(steps))) continue
     seenRoots.add(realTop)
     const relPath = steps === '' ? '.' : steps.split(sep).join('/')
     repos.push({ root: realTop, name: relPath === '.' ? (top.split(sep).pop() ?? '.') : (relPath.split('/').pop() ?? relPath), relPath })
   }
   return repos.sort((left, right) => left.relPath.localeCompare(right.relPath))
+}
+
+/** Workspaces this process has seen on a session, and the session that names each. */
+const knownWorkspaces = new Set()
+const sessionWorkspaces = new Map()
+
+/**
+ * Record one workspace as session-owned.
+ * @param {unknown} cwd - the session working directory.
+ * @param {unknown} sessionId - the owning session id.
+ */
+function rememberWorkspace(cwd, sessionId) {
+  if (typeof cwd !== 'string' || cwd === '' || !isAbsolute(cwd)) return
+  const workspace = resolve(cwd)
+  knownWorkspaces.add(workspace)
+  if (typeof sessionId === 'string' && sessionId !== '') sessionWorkspaces.set(sessionId, workspace)
+}
+
+/**
+ * Resolve a request's workspace, refusing one no session in this process names.
+ * @param {{ get?: Function, sessions?: object }} scope - the Host scope.
+ * @param {unknown} sessionId - the requesting session.
+ * @param {unknown} rawCwd - the requested workspace.
+ * @returns {string} the absolute workspace.
+ */
+function workspaceFor(scope, sessionId, rawCwd) {
+  if (typeof rawCwd !== 'string' || rawCwd === '' || !isAbsolute(rawCwd)) {
+    throw failure('An absolute workspace path is required.', 'bad-workspace')
+  }
+  const workspace = resolve(rawCwd)
+  if (knownWorkspaces.has(workspace)) return workspace
+  const remembered = typeof sessionId === 'string' ? sessionWorkspaces.get(sessionId) : undefined
+  if (remembered === workspace) {
+    knownWorkspaces.add(workspace)
+    return workspace
+  }
+  let sessions
+  try {
+    sessions = typeof scope.get === 'function' ? scope.get('sessions') : scope.sessions
+  } catch {
+    sessions = undefined
+  }
+  const session = typeof sessionId === 'string' && typeof sessions?.get === 'function'
+    ? sessions.get(sessionId)
+    : undefined
+  if (session?.header?.cwd !== undefined && resolve(session.header.cwd) === workspace) {
+    rememberWorkspace(workspace, sessionId)
+    return workspace
+  }
+  throw failure('This workspace is not attached to a session in this process.', 'unknown-workspace')
 }
 
 /** Repository scans reused briefly so rapid polls share one walk. */
@@ -563,8 +655,8 @@ async function reposOf(workspace) {
  * @param {string} root - repository top level.
  * @returns {Promise<string | undefined>}
  */
-async function headOf(root) {
-  const result = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root })
+async function headOf(root, signal) {
+  const result = await git(['rev-parse', '--verify', '--quiet', 'HEAD'], { cwd: root, signal })
   if (result.code !== 0) return undefined
   const oid = result.stdout.toString('utf8').trim()
   return oid === '' ? undefined : oid
@@ -594,14 +686,19 @@ async function countLines(path) {
  * @returns {Promise<object>}
  */
 export async function repoChanges(repo, base, context) {
-  const [head, status] = await Promise.all([headOf(repo.root), statusOf(repo.root)])
+  const signal = context.signal
+  const [head, status] = await Promise.all([headOf(repo.root, signal), statusOf(repo.root, signal)])
   const baseCommit = base ?? head ?? EMPTY_TREE
   const statusByPath = new Map(status.files.filter((file) => !file.ignored).map((file) => [file.path, file]))
   const files = new Map()
 
-  const nameStatus = parseNameStatusZ((await gitOk(['diff', '--name-status', '-z', '-M', baseCommit, '--'], { cwd: repo.root })).toString('utf8'))
-  const numstat = parseNumstatZ((await gitOk(['diff', '--numstat', '-z', '-M', baseCommit, '--'], { cwd: repo.root })).toString('utf8'))
+  const nameStatus = parseNameStatusZ((await gitOk(['diff', '--name-status', '-z', '-M', baseCommit, '--'], { cwd: repo.root, signal })).toString('utf8'))
+  const numstat = parseNumstatZ((await gitOk(['diff', '--numstat', '-z', '-M', baseCommit, '--'], { cwd: repo.root, signal })).toString('utf8'))
   for (const entry of nameStatus) {
+    // `git diff <base>` compares the base tree with the *index*, so a file that
+    // exists in the base tree and on disk but never entered the index reads as
+    // deleted. The untracked pass below compares the real files instead.
+    if (statusByPath.get(entry.path)?.untracked === true) continue
     const stat = numstat.get(entry.path) ?? { additions: 0, deletions: 0, binary: false }
     const flags = statusByPath.get(entry.path)
     files.set(entry.path, {
@@ -609,7 +706,7 @@ export async function repoChanges(repo, base, context) {
       oldPath: entry.origPath,
       status: entry.status,
       untracked: false,
-      staged: flags === undefined ? true : flags.x !== '.' && flags.x !== '?',
+      staged: flags === undefined ? false : flags.x !== '.' && flags.x !== '?',
       unstaged: flags === undefined ? false : flags.y !== '.' && flags.y !== '?',
       additions: stat.additions,
       deletions: stat.deletions,
@@ -620,6 +717,24 @@ export async function repoChanges(repo, base, context) {
   for (const entry of status.files) {
     if (entry.ignored) continue
     if (entry.untracked) {
+      const category = classify(entry.path, context.groups)
+      if (await pathInBase(repo.root, baseCommit, entry.path, context.signal)) {
+        // The file was already untracked at the base: report only its delta.
+        const delta = await compareUntrackedWithBase(repo.root, baseCommit, entry.path, context.signal)
+        if (delta === undefined) continue
+        files.set(entry.path, {
+          path: entry.path,
+          status: delta.deletions > 0 && delta.additions === 0 ? 'D' : 'M',
+          untracked: true,
+          staged: false,
+          unstaged: true,
+          additions: delta.additions,
+          deletions: delta.deletions,
+          binary: delta.binary,
+          category,
+        })
+        continue
+      }
       const counted = await countLines(join(repo.root, entry.path))
       files.set(entry.path, {
         path: entry.path,
@@ -630,7 +745,7 @@ export async function repoChanges(repo, base, context) {
         additions: counted.additions,
         deletions: 0,
         binary: counted.binary,
-        category: classify(entry.path, context.groups),
+        category,
       })
       continue
     }
@@ -676,7 +791,12 @@ export async function checkpointsOf(sessionId, repos) {
       if (line.trim() === '') continue
       const [refname, commit, subject] = line.split('\0')
       if (refname === undefined || commit === undefined) continue
-      const turn = Number.parseInt(refname.slice(refname.lastIndexOf('/') + 1), 10)
+      const segment = refname.slice(refname.lastIndexOf('/') + 1)
+      const dashed = /-([0-9]+)$/u.exec(segment)
+      const own = segment.startsWith(`${repoRefKey(repo.root)}-`)
+      const legacy = dashed === null && /^[0-9]+$/u.test(segment)
+      if (!own && !legacy) continue
+      const turn = Number.parseInt(dashed === null ? segment : dashed[1], 10)
       if (!Number.isFinite(turn)) continue
       let entry = byTurn.get(turn)
       if (entry === undefined) {
@@ -697,9 +817,25 @@ export async function checkpointsOf(sessionId, repos) {
   return [...byTurn.values()].sort((left, right) => left.turn - right.turn)
 }
 
+/** A short, stable key for one repository path, so linked worktrees never share a ref. */
+function repoRefKey(root) {
+  return createHash('sha1').update(String(root)).digest('hex').slice(0, 10)
+}
+
 /** A ref-safe session part. */
 function sanitizeRefPart(value) {
   return String(value).replace(/[^A-Za-z0-9._-]/gu, '_')
+}
+
+/**
+ * Drop `undefined` fields and other non-JSON values so a tool result is lossless
+ * JSON, which the tool layer validates.
+ * @template T
+ * @param {T} value - candidate value.
+ * @returns {T}
+ */
+function jsonSafe(value) {
+  return JSON.parse(JSON.stringify(value))
 }
 
 /**
@@ -713,11 +849,12 @@ export async function checkpointTurn(session, turn, warn = () => {}) {
   const header = session?.header ?? {}
   const cwd = header.cwd
   if (typeof cwd !== 'string' || cwd === '') return
+  rememberWorkspace(cwd, session.id)
   if (header.origin === 'subagent' || (header.delegationDepth ?? 0) > 0) return
   const safeId = sanitizeRefPart(session.id)
   const repos = await findRepos(cwd).catch(() => [])
   for (const repo of repos) {
-    const ref = `${REF_PREFIX}/${safeId}/${turn}`
+    const ref = `${REF_PREFIX}/${safeId}/${repoRefKey(repo.root)}-${turn}`
     const existing = await git(['rev-parse', '--verify', '--quiet', ref], { cwd: repo.root })
     if (existing.code === 0) continue
     const scratch = await mkdtemp(join(tmpdir(), 'dsh-changes-')).catch(() => undefined)
@@ -750,15 +887,85 @@ export async function checkpointTurn(session, turn, warn = () => {}) {
 async function pruneCheckpoints(root, safeId) {
   const result = await git(['for-each-ref', '--format=%(refname)', `${REF_PREFIX}/${safeId}/`], { cwd: root })
   if (result.code !== 0) return
+  const ownKey = `${repoRefKey(root)}-`
   const turns = result.stdout.toString('utf8')
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '')
-    .map((ref) => ({ ref, turn: Number.parseInt(ref.slice(ref.lastIndexOf('/') + 1), 10) }))
+    .map((ref) => {
+      const segment = ref.slice(ref.lastIndexOf('/') + 1)
+      return { ref, segment }
+    })
+    .filter(({ segment }) => segment.startsWith(ownKey))
+    .map(({ ref, segment }) => ({ ref, turn: Number.parseInt(segment.slice(ownKey.length), 10) }))
     .filter(({ turn }) => Number.isFinite(turn))
     .sort((left, right) => left.turn - right.turn)
   for (const { ref } of turns.slice(0, Math.max(0, turns.length - KEEP_CHECKPOINTS))) {
     await git(['update-ref', '-d', ref], { cwd: root }).catch(() => {})
+  }
+}
+
+/**
+ * Whether a base commit contains one path.
+ * @param {string} root - repository top level.
+ * @param {string} base - base commit.
+ * @param {string} path - repository-relative path.
+ * @param {AbortSignal} [signal] - caller cancellation.
+ * @returns {Promise<boolean>}
+ */
+async function pathInBase(root, base, path, signal) {
+  if (base === EMPTY_TREE) return false
+  const result = await git(['cat-file', '-e', `${base}:${path}`], { cwd: root, signal })
+  return result.code === 0
+}
+
+/**
+ * Compare one file with the version the base commit holds. Untracked files that
+ * already existed at the checkpoint are not "added": only their own delta is
+ * reported, which keeps a since-last-message view honest.
+ * @param {string} root - repository top level.
+ * @param {string} base - base commit.
+ * @param {string} relPath - repository-relative path.
+ * @param {AbortSignal} [signal] - caller cancellation.
+ * @param {boolean} [patch] - also render the unified diff.
+ * @returns {Promise<{ additions: number, deletions: number, binary: boolean, diff?: string } | undefined>}
+ *   undefined when the file is byte-identical to the base version.
+ */
+async function compareUntrackedWithBase(root, base, relPath, signal, patch = false) {
+  const absolute = join(root, relPath)
+  const workBuffer = await readFile(absolute).catch(() => undefined)
+  if (workBuffer === undefined) return undefined
+  const baseBuffer = await git(['show', `${base}:${relPath}`], { cwd: root, signal })
+  if (baseBuffer.code !== 0) return undefined
+  const before = baseBuffer.stdout
+  if (before.equals(workBuffer)) return undefined
+  if (before.includes(0) || workBuffer.includes(0)) {
+    return { additions: 0, deletions: 0, binary: true, ...(patch ? { diff: `diff --git a/${relPath} b/${relPath}\nBinary file ${relPath} changed (${before.length} → ${workBuffer.length} bytes)\n` } : {}) }
+  }
+  const scratch = await mkdtemp(join(tmpdir(), 'dsh-changes-'))
+  try {
+    const beforePath = join(scratch, 'before')
+    const afterPath = join(scratch, 'after')
+    await writeFile(beforePath, before)
+    await writeFile(afterPath, workBuffer)
+    const result = await git(['diff', '--no-index', '--no-color', '--unified=3', '--', beforePath, afterPath], { cwd: scratch, signal })
+    // `--no-index` exits 1 when the files differ, which is the expected case.
+    if (result.code !== 0 && result.code !== 1) throw failure(`git diff failed: ${result.stderr.trim()}`, 'git-failed')
+    const text = result.stdout.toString('utf8')
+    let additions = 0
+    let deletions = 0
+    for (const line of text.split('\n')) {
+      if (line.startsWith('+') && !line.startsWith('+++')) additions += 1
+      else if (line.startsWith('-') && !line.startsWith('---')) deletions += 1
+    }
+    if (!patch) return { additions, deletions, binary: false }
+    const rewritten = text
+      .replace(/^diff --git a\/.*? b\/.*$/mu, `diff --git a/${relPath} b/${relPath}`)
+      .replace(/^--- a\/.*$/mu, `--- a/${relPath}`)
+      .replace(/^\+\+\+ b\/.*$/mu, `+++ b/${relPath}`)
+    return { additions, deletions, binary: false, diff: rewritten }
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -793,20 +1000,42 @@ async function untrackedDiff(root, relPath) {
  * @param {string | undefined} base - base commit; undefined means HEAD.
  * @returns {Promise<{ diff: string, binary: boolean, truncated: boolean, base: string }>}
  */
-export async function fileDiff(repo, path, base) {
+export async function fileDiff(repo, path, base, signal) {
   const absolute = resolve(repo.root, path)
   const steps = relative(repo.root, absolute)
   if (steps === '' || steps.startsWith('..') || isAbsolute(steps)) {
     throw failure('The file is outside the repository.', 'outside-repo')
   }
-  const head = await headOf(repo.root)
+  const realRoot = await realpath(repo.root).catch(() => repo.root)
+  const info = await stat(absolute).catch(() => undefined)
+  if (info !== undefined) {
+    if (!info.isFile()) throw failure('The path is not a regular file.', 'not-a-file')
+    const resolved = await realpath(absolute).catch(() => absolute)
+    const resolvedSteps = relative(realRoot, resolved)
+    if (resolvedSteps.startsWith('..') || isAbsolute(resolvedSteps)) {
+      throw failure('The file resolves outside the repository.', 'outside-repo')
+    }
+  }
+  const head = await headOf(repo.root, signal)
   const baseCommit = base ?? head ?? EMPTY_TREE
-  const tracked = await git(['ls-files', '--error-unmatch', '--', path], { cwd: repo.root })
+  const tracked = await git(['ls-files', '--error-unmatch', '--', path], { cwd: repo.root, signal })
   if (tracked.code !== 0) {
+    if (await pathInBase(repo.root, baseCommit, path, signal)) {
+      const comparison = await compareUntrackedWithBase(repo.root, baseCommit, path, signal, true)
+      if (comparison === undefined) return { diff: '', binary: false, truncated: false, base: baseCommit }
+      const text = comparison.diff ?? ''
+      const truncated = text.length > MAX_DIFF_BYTES
+      return {
+        diff: truncated ? `${text.slice(0, MAX_DIFF_BYTES)}\n\n(Diff truncated at ${Math.round(MAX_DIFF_BYTES / 1024)} KiB.)\n` : text,
+        binary: comparison.binary,
+        truncated,
+        base: baseCommit,
+      }
+    }
     const result = await untrackedDiff(repo.root, path)
     return { ...result, base: baseCommit }
   }
-  const result = await git(['diff', '--no-color', '--no-ext-diff', '--unified=3', '-M', baseCommit, '--', path], { cwd: repo.root })
+  const result = await git(['diff', '--no-color', '--no-ext-diff', '--unified=3', '-M', baseCommit, '--', path], { cwd: repo.root, signal })
   if (result.code !== 0) throw failure(`git diff failed: ${result.stderr.trim()}`, 'git-failed')
   const binary = result.stdout.includes(0) || /^Binary files /mu.test(result.stdout.toString('utf8'))
   const text = result.stdout.toString('utf8')
@@ -928,7 +1157,7 @@ export async function resolveBases(mode, turn, repos, sessionId) {
  * @param {{ cwd: string, sessionId: string, mode?: string, turn?: number }} request - request inputs.
  * @returns {Promise<object>}
  */
-export async function overviewOf(request) {
+export async function overviewOf(request, options = {}) {
   const workspace = resolve(String(request.cwd ?? ''))
   const info = await stat(workspace).catch(() => undefined)
   if (info === undefined || !info.isDirectory()) throw failure('The workspace directory does not exist.', 'missing-workspace')
@@ -939,7 +1168,7 @@ export async function overviewOf(request) {
   for (const repo of repos) {
     const base = resolved.bases.get(repo.root)
     try {
-      rows.push(await repoChanges(repo, base, { groups: groupsInfo.groups }))
+      rows.push(await repoChanges(repo, base, { groups: groupsInfo.groups, signal: options.signal }))
     } catch (error) {
       rows.push({ ...repo, files: [], totals: { files: 0, additions: 0, deletions: 0 }, error: String(error?.message ?? error) })
     }
@@ -1024,14 +1253,13 @@ async function handle(scope, request, response) {
     const body = await readJsonBody(request)
 
     if (operation === '/overview') {
-      if (typeof body.cwd !== 'string' || body.cwd === '') return send(400, { ok: false, error: 'A workspace path is required.' })
-      return send(200, { ok: true, ...(await overviewOf(body)) })
+      const workspace = workspaceFor(scope, body.sessionId, body.cwd)
+      return send(200, { ok: true, ...(await overviewOf({ ...body, cwd: workspace })) })
     }
 
     if (operation === '/diff') {
-      if (typeof body.cwd !== 'string' || body.cwd === '') return send(400, { ok: false, error: 'A workspace path is required.' })
       if (typeof body.path !== 'string' || body.path === '') return send(400, { ok: false, error: 'A file path is required.' })
-      const workspace = resolve(body.cwd)
+      const workspace = workspaceFor(scope, body.sessionId, body.cwd)
       const repos = await reposOf(workspace)
       const repo = repos.find((candidate) => candidate.relPath === (body.repo ?? '.')) ?? repos.find((candidate) => candidate.root === body.repo) ?? (repos.length === 1 ? repos[0] : undefined)
       if (repo === undefined) return send(404, { ok: false, error: 'That repository is not under this workspace.' })
@@ -1041,8 +1269,7 @@ async function handle(scope, request, response) {
     }
 
     if (operation === '/groups') {
-      if (typeof body.cwd !== 'string' || body.cwd === '') return send(400, { ok: false, error: 'A workspace path is required.' })
-      const workspace = resolve(body.cwd)
+      const workspace = workspaceFor(scope, body.sessionId, body.cwd)
       if (body.save === true) {
         const path = await saveGroups(workspace, body.groups)
         return send(200, { ok: true, ...(await effectiveGroups(workspace)), saved: path })
@@ -1051,8 +1278,8 @@ async function handle(scope, request, response) {
     }
 
     if (operation === '/suggest') {
-      if (typeof body.cwd !== 'string' || body.cwd === '') return send(400, { ok: false, error: 'A workspace path is required.' })
-      const overview = await overviewOf(body)
+      const workspace = workspaceFor(scope, body.sessionId, body.cwd)
+      const overview = await overviewOf({ ...body, cwd: workspace })
       const files = overview.repos.flatMap((repo) => repo.files.map((file) => ({ ...file, repo: repo.relPath })))
       return send(200, { ok: true, files: files.length, ...suggestGroups(files, overview.groups) })
     }
@@ -1060,7 +1287,7 @@ async function handle(scope, request, response) {
     return send(404, { ok: false, error: 'Unknown operation.' })
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : 'failed'
-    const status = code === 'missing-workspace' ? 404 : code === 'outside-repo' ? 403 : code === 'git-failed' ? 500 : 400
+    const status = code === 'missing-workspace' ? 404 : code === 'outside-repo' || code === 'unknown-workspace' || code === 'not-a-file' ? 403 : code === 'git-failed' ? 500 : 400
     return send(status, { ok: false, code, error: String(error?.message ?? error) })
   }
 }
@@ -1166,34 +1393,35 @@ function registerTool(scope) {
       const action = args?.action ?? 'summary'
       const workspace = String(args?.workspace ?? workspaceOf(exec) ?? '')
       if (workspace === '') throw new Error('No workspace: pass `workspace` explicitly.')
+      rememberWorkspace(workspace, String(exec?.agent?.id ?? ''))
       if (action === 'diff') {
-        const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn })
+        const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn }, { signal: exec?.signal })
         const repos = overview.repos
         const repo = repos.find((candidate) => candidate.relPath === (args?.repo ?? '.')) ?? (repos.length === 1 ? repos[0] : undefined)
         if (repo === undefined) throw new Error(`No repository "${String(args?.repo)}" under ${workspace}.`)
         if (typeof args?.path !== 'string' || args.path === '') throw new Error('Pass `path` to diff.')
-        const result = await fileDiff(repo, args.path, repo.base)
-        return { ok: true, repo: repo.relPath, path: args.path, base: result.base, binary: result.binary, truncated: result.truncated, diff: result.diff }
+        const result = await fileDiff(repo, args.path, repo.base, exec?.signal)
+        return jsonSafe({ ok: true, repo: repo.relPath, path: args.path, base: result.base, binary: result.binary, truncated: result.truncated, diff: result.diff })
       }
       if (action === 'suggest_groups') {
-        const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn })
+        const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn }, { signal: exec?.signal })
         const files = overview.repos.flatMap((repo) => repo.files.map((file) => ({ ...file, repo: repo.relPath })))
         const proposal = suggestGroups(files, overview.groups)
-        return {
+        return jsonSafe({
           ok: true,
           files: files.length,
           current: overview.groups.map((group) => ({ id: group.id, label: group.label })),
           proposal: proposal.groups,
           unmatched: proposal.unmatched,
           hint: 'Refine the labels and patterns if the workspace has a clearer vocabulary, then call changes with action "save_groups" and this group list.',
-        }
+        })
       }
       if (action === 'save_groups') {
         const path = await saveGroups(workspace, args?.groups)
-        return { ok: true, saved: path, groups: (await effectiveGroups(workspace)).groups }
+        return jsonSafe({ ok: true, saved: path, groups: (await effectiveGroups(workspace)).groups })
       }
-      const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn })
-      return { ok: true, ...toolSummary(overview) }
+      const overview = await overviewOf({ cwd: workspace, sessionId: String(exec?.agent?.id ?? ''), mode: args?.mode ?? 'last-message', turn: args?.turn }, { signal: exec?.signal })
+      return jsonSafe({ ok: true, ...toolSummary(overview) })
     },
   }), 'dsh-changes: agent tool')
 }
@@ -1214,7 +1442,11 @@ export function apply(ctx) {
   ctx.inject(['tools'], (scope) => {
     registerTool(scope)
   })
+  ctx.on('agent/created', ({ agent }) => {
+    rememberWorkspace(agent?.session?.header?.cwd, agent?.session?.id)
+  })
   ctx.on('session/event', (session, event) => {
+    rememberWorkspace(session?.header?.cwd, session?.id)
     if (event?.type !== 'turn/start') return
     const turn = event.data?.turn
     if (typeof turn !== 'number') return
@@ -1235,6 +1467,7 @@ export function apply(ctx) {
 
 /** Internal helpers for `npm test`; not part of the plugin API. */
 export const __test = {
+  handle,
   parseStatusV2Z,
   parseNameStatusZ,
   parseNumstatZ,

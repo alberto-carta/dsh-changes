@@ -16,6 +16,9 @@
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "docs",
     "test"
   ],
   "dsh": {
@@ -34,6 +37,26 @@
     }
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "preview": "node tools/render-preview.mjs --png"
+  },
+  "license": "MIT",
+  "author": "Alberto Carta",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/alberto-carta/dsh-changes.git"
+  },
+  "homepage": "https://github.com/alberto-carta/dsh-changes#readme",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "git",
+    "diff",
+    "changes",
+    "workspace"
+  ],
+  "engines": {
+    "node": ">=20"
   }
 }

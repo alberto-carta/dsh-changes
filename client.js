@@ -81,6 +81,7 @@ window.__ModuleLoader__.load({
       warmup: 'Reading the repositories…',
       baseHead: 'against HEAD',
       baseTurn: 'against the start of turn {turn}',
+      baseLast: 'against the start of your last message',
       baseSession: 'against the start of the session',
       noRepoSelected: 'No repository selected.',
     }
@@ -147,6 +148,7 @@ window.__ModuleLoader__.load({
       warmup: 'Lettura dei repository…',
       baseHead: 'rispetto a HEAD',
       baseTurn: 'rispetto all’inizio del turno {turn}',
+      baseLast: 'rispetto all’inizio del tuo ultimo messaggio',
       baseSession: 'rispetto all’inizio della sessione',
       noRepoSelected: 'Nessun repository selezionato.',
     }
@@ -445,8 +447,9 @@ window.__ModuleLoader__.load({
       diffEmptyTitle: { fontSize: 13, color: 'var(--dsw-alias-label-primary)' },
       diffEmptyHint: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary)' },
       actionButton: {
-        display: 'inline-grid',
-        placeItems: 'center',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
         minWidth: 26,
         height: 26,
         padding: '0 6px',
@@ -454,6 +457,7 @@ window.__ModuleLoader__.load({
         border: '1px solid transparent',
         background: 'transparent',
         color: 'var(--dsw-alias-label-secondary)',
+        fontFamily: 'inherit',
         fontSize: 13,
         cursor: 'pointer',
       },
@@ -759,6 +763,7 @@ window.__ModuleLoader__.load({
       if (mode?.requested === 'worktree') return t('baseHead')
       if (mode?.requested === 'session') return t('baseSession')
       if (mode?.requested === 'turn' && mode.turn !== undefined) return String(t('baseTurn')).replace('{turn}', String(mode.turn))
+      if (mode?.requested === 'last-message') return t('baseLast')
       if (mode?.turn !== undefined) return String(t('baseTurn')).replace('{turn}', String(mode.turn))
       return t('baseHead')
     }
@@ -864,8 +869,8 @@ window.__ModuleLoader__.load({
               h('span', { style: { color: 'var(--dsw-alias-state-error-primary)' } }, `−${number(file.deletions)}`),
               h('span', { style: styles.dim }, baseLabel(t, props.mode)))),
           h('div', { style: styles.diffActions },
-            h(ActionButton, { label: t('openFile'), title: t('openFile'), disabled: onOpen === undefined, onClick: onOpen }, '↗'),
-            h(ActionButton, { label: t('copyPath'), title: t('copyPath'), onClick: onCopy }, '⧉'))),
+            h(ActionButton, { label: t('openFile'), title: t('openFile'), disabled: onOpen === undefined, onClick: onOpen }, h(IconOpen)),
+            h(ActionButton, { label: t('copyPath'), title: t('copyPath'), onClick: onCopy }, h(IconCopy)))),
         loading
           ? h('div', { style: styles.diffBodyEmpty }, h(Spinner, { size: 12 }), t('loading'))
           : error !== undefined && error !== null
@@ -897,7 +902,32 @@ window.__ModuleLoader__.load({
       }, props.children)
     }
 
-    /** A small spinner. */
+    /** The outbound-arrow icon of the diff header's open action. */
+function IconOpen() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
+    style: { display: 'block' },
+  },
+  h('path', {
+    d: 'M6.2 3.2H13v6.8M13 3.2 4.6 11.6',
+    stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+  }))
+}
+
+/** The copy icon of the diff header's path action. */
+function IconCopy() {
+  return h('svg', {
+    width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true',
+    style: { display: 'block' },
+  },
+  h('rect', { x: 5.6, y: 5.6, width: 7.6, height: 7.6, rx: 1.4, stroke: 'currentColor', strokeWidth: 1.3 }),
+  h('path', {
+    d: 'M10.4 5.6V4.2A1.4 1.4 0 0 0 9 2.8H4.2A1.4 1.4 0 0 0 2.8 4.2V9a1.4 1.4 0 0 0 1.4 1.4h1.4',
+    stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round',
+  }))
+}
+
+/** A small spinner. */
     function Spinner(props) {
       const size = props?.size ?? 13
       return h('span', {

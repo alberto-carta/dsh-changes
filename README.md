@@ -8,6 +8,15 @@ The point is the glance: after the agent does work, open the tab (or ask
 "what changed?") and see the files it touched — without leaving the GUI or walking
 the folder by hand.
 
+## Preview
+
+![The Changes tab: repositories, mode switch, category groups and a diff](docs/changes-tab.png)
+
+![The changes tool rendered as a chat card](docs/changes-card.png)
+
+These are rendered from the plugin's own components with example data — not
+mock-ups. Regenerate them with `npm run preview` (headless Firefox).
+
 ## What it shows
 
 - **Every repository under the workspace**, not only the one enclosing it. The
@@ -104,11 +113,29 @@ take precedence over the workspace file.
 - The HTTP route only serves a workspace that a session in this process names, so
   a same-origin client cannot use it to scan or write arbitrary directories.
 
+## Install
+
+This machine installs it as a linked checkout, so edits reload into the running
+GUI:
+
+```sh
+dsh plugin --profile web add link:/path/to/dsh-changes
+```
+
+From a clone, the same command works; `pnpm`'s git spec is accepted too
+(`dsh plugin --profile web add github:alberto-carta/dsh-changes`). The bundle is
+a profile layer: after installing, hard-refresh the browser once.
+
 ## Build and test
 
 Plain ES modules, no build step. The client half is a browser module loaded by
 `window.__ModuleLoader__`.
 
 ```sh
-npm test    # host engine + a DOM-free render smoke test of both UI seats
+npm test        # host engine, HTTP route and a DOM-free render of both UI seats
+npm run preview # regenerate docs/*.png from the real components (needs firefox)
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

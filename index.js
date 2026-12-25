@@ -1238,7 +1238,10 @@ async function handle(scope, request, response) {
     response.end(JSON.stringify(payload))
   }
   try {
-    const rejection = scope.connection.requestRejection(request)
+    const connection = scope.connection
+    const rejection = connection !== undefined && typeof connection.requestRejection === 'function'
+      ? connection.requestRejection(request)
+      : undefined
     if (rejection !== undefined) {
       return send(rejection, {
         ok: false,

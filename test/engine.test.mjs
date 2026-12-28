@@ -368,3 +368,23 @@ test('suggestGroups proposes buckets for the changed extensions', async () => {
 test('the exported test surface is complete', () => {
   for (const key of Object.keys(__test)) assert.notEqual(__test[key], undefined)
 })
+
+test('checkpoints keep tracked files that match .gitignore', async () => {
+  const root = await tempWorkspace()
+  try {
+    const repo = join(root, 'repo')
+    await makeRepo(repo, { 'a.txt': 'one\n', '.gitignore': '*.out\n' })
+    await writeFile(join(repo, 'kept.out'), 'kept\n')
+    await git(['add', '-f', 'kept.out'], repo)
+    await git(['commit', '-q', '-m', 'track an ignored file'], repo)
+    const session = { id: 'session-ignored', header: { cwd: root } }
+    await checkpointTurn(session, 1)
+    const [checkpoint] = await checkpointsOf('session-ignored', [{ root: repo }])
+    const base = checkpoint.repos[repo]
+    await assert.doesNotReject(() => git(['cat-file', '-e', `${base}:kept.out`], repo), 'snapshot contains the tracked-ignored file')
+    const overview = await overviewOf({ cwd: root, sessionId: 'session-ignored', mode: 'last-message' })
+    assert.equal(overview.repos[0].files.length, 0, 'a clean worktree shows no phantom additions')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

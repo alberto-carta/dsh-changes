@@ -861,6 +861,11 @@ export async function checkpointTurn(session, turn, warn = () => {}) {
     if (scratch === undefined) return
     try {
       const env = { GIT_INDEX_FILE: join(scratch, 'index') }
+      // Seed the scratch index from HEAD first: `git add --all` on an empty
+      // index skips files that are tracked but match .gitignore rules (common
+      // for generated *.out files committed with `git add -f`). Those files
+      // would then look "added" in every since-last-message diff.
+      await git(['read-tree', 'HEAD'], { cwd: repo.root, env })
       await gitOk(['add', '--all', '--ignore-errors'], { cwd: repo.root, env })
       const tree = (await gitOk(['write-tree'], { cwd: repo.root, env })).toString('utf8').trim()
       const message = JSON.stringify({ plugin: 'dsh-changes', session: session.id, turn, at: Date.now(), cwd })
